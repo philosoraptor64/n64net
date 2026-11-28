@@ -286,6 +286,22 @@ void n64net_resync_enable(n64net_input *net, int is_host, uint32_t state_size,
                           void (*save)(void *user, uint8_t *out), void (*load)(void *user, const uint8_t *in),
                           void *user);
 int n64net_resync_hold(n64net_input *net, uint32_t tick);
+/* Live resync (no hold): set a capture function while the game can replay ticks (rollback running), NULL while it
+ * can't (lockstep menus); call it again whenever that changes. The host picks live or hold for each resync from
+ * its setting when it starts one; the others follow (a guest that can't replay then fails that resync).
+ *  - capture(): copy the state the game has right now (cheap: what save() will encode). n64net calls it at the
+ *    start of the hold tick H, and again whenever a rollback replays through H, until the copy is final (every
+ *    input before H confirmed). Games using n64net_rollback_frame get this from the driver; others call
+ *    n64net_resync_capture_point(net, t) at the start of every tick t they simulate, live or replayed.
+ *  - save() then runs on a worker thread and encodes that copy (never live memory: the game goes on meanwhile).
+ *  - n64net_resync_take(net, t, &from): call once per live frame, before simulating tick t (with
+ *    n64net_rollback_frame the driver does it). On a guest, once the host's state is here, it calls load() (the
+ *    host's state before tick `from`, written over the game's state now) and returns 1: replay from `from` up to
+ *    t with the inputs known now, as after a rollback. n64net_resync_hold returns 0 in this mode.
+ * The sync checks start again after the tick the guest took the state at. */
+void n64net_resync_set_live(n64net_input *net, void (*capture)(void *user));
+void n64net_resync_capture_point(n64net_input *net, uint32_t tick);
+int n64net_resync_take(n64net_input *net, uint32_t tick, uint32_t *from);
 /* Host: start a resync without a desync (tests: a resync of states in step must find 0 pieces differing; later:
  * bringing a machine in). It counts toward the 3 per match. 0 = not possible (not the host, off, failed). */
 int n64net_resync_request(n64net_input *net);

@@ -38,12 +38,14 @@
 #include "n64net_input.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -335,13 +337,27 @@ struct n64net_input {
         std::deque<uint32_t> queue;        // host: kind << 31 | first piece
         uint32_t done_repeats = 0, done_id = 0;
         uint64_t done_at = 0;
+        // live (n64net_resync_set_live): nobody holds. Each machine captures its state as it passes the hold
+        // tick (again when a rollback replays it); once nothing before it can change, a worker thread encodes
+        // the capture (save) and hashes it; a guest takes the host's state at a later frame and replays from H.
+        bool live = false;
+        void (*capture)(void *) = nullptr;
+        bool captured = false, ready = false, encode_started = false;
+        std::atomic<bool> encoded{false};
+        std::thread worker;
+        uint32_t resume = 0, resume_max = 0;   // guest: the tick it took the state at; host: the latest of those
+        void Join() { if (worker.joinable()) worker.join(); }
     } rs;
+    ~n64net_input() { rs.Join(); }
     void ResyncMaybeStart();
     void ResyncBegin(uint32_t id, uint32_t hold);
     void ResyncFail(const char *why);
     void ResyncServe();
     void ResyncSaveMine();
     void ResyncGuestStep();
+    void ResyncLiveStep(uint32_t tick);
+    void ResyncCapturePoint(uint32_t tick);
+    int ResyncTake(uint32_t tick, uint32_t *from);
     void ResyncHandle(Reader &r, uint8_t player, uint8_t what);
     void ResyncSend(uint8_t what, const uint8_t *body, uint32_t len);
     uint32_t ResyncNeededMask() const {
@@ -1726,9 +1742,26 @@ int n64net_rollback_frame(n64net_input *net, uint32_t tick, const n64net_rollbac
         }
         cb->save(cb->user, k);
         net->slot_tick[k] = t;
+        net->ResyncCapturePoint(t);   // (live resync: the state before the hold tick)
     };
     int depth = 0;
     uint32_t from;
+    // live resync, a guest: the host's state (of an earlier tick) was just loaded: replay from there to here
+    if (n64net_resync_take(net, tick, &from) && from < tick) {
+        const uint64_t replay_start = net->Now();
+        net->resimulating = 1;
+        for (uint32_t t = from; t < tick; t++) {
+            net->driver_tick = t;
+            save(t);
+            cb->advance(cb->user);
+        }
+        net->resimulating = 0;
+        depth = (int)(tick - from);
+        n64net_input_note_replay(net, (uint32_t)depth, net->Now() - replay_start);
+        net->driver_tick = tick;
+        save(tick);
+        return depth;
+    }
     if (n64net_take_rollback(net, &from) && from < tick) {
         uint32_t slot = kNoTick;
         if (net->slot_tick[from % n] == from) {
@@ -1932,6 +1965,7 @@ void n64net_input::ResyncSend(uint8_t what, const uint8_t *body, uint32_t len) {
 
 void n64net_input::ResyncFail(const char *why) {
     Log("n64net input: resync %u failed: %s\n", rs.id, why);
+    rs.Join();
     rs.failed = true;
     rs.active = false;
     rs.buf.clear();
@@ -1951,6 +1985,11 @@ void n64net_input::ResyncMaybeStart() {
 }
 
 void n64net_input::ResyncBegin(uint32_t id, uint32_t hold) {
+    rs.Join();
+    if (rs.host) rs.live = rs.capture != nullptr;   // the game can replay now (a guest follows the host's choice)
+    rs.captured = rs.ready = rs.encode_started = false;
+    rs.encoded = false;
+    rs.resume_max = 0;
     rs.id = id;
     rs.hold = hold;
     rs.started++;
@@ -1998,6 +2037,11 @@ void n64net_input::ResyncGuestStep() {
         ResyncFail("the assembled state doesn't match the host's");
         return;
     }
+    if (rs.live) {   // the game takes it at its next frame (n64net_resync_take) and replays from the hold
+        if (!rs.ready) Log("n64net input: resync %u: the host's state of tick %u is here\n", rs.id, rs.hold);
+        rs.ready = true;
+        return;
+    }
     rs.load(rs.user, rs.buf.data());
     // the rollback driver's saved states are from the old timeline: none may be loaded again (the port's next
     // n64net_rollback_frame at the hold saves the loaded state)
@@ -2016,10 +2060,11 @@ void n64net_input::ResyncGuestStep() {
 void n64net_input::ResyncServe() {
     const uint64_t now = Now();
     if (rs.done_repeats && now - rs.done_at >= 50000) {   // a guest: "loaded" (repeated: UDP)
-        uint8_t body[4];
+        uint8_t body[8];
         Writer w{body};
         w.U32(local_mask);
-        ResyncSend(kRsDone, body, 4);
+        w.U32(rs.resume);   // (live: the tick this machine took the state at)
+        ResyncSend(kRsDone, body, 8);
         rs.done_repeats--;
         rs.done_at = now;
     }
@@ -2028,11 +2073,12 @@ void n64net_input::ResyncServe() {
     if (repeat) rs.repeat_at = now;
     if (rs.host) {
         if (repeat) {
-            uint8_t body[8];
+            uint8_t body[9];
             Writer w{body};
             w.U32(rs.hold);
             w.U32(rs.size);
-            ResyncSend(kRsHold, body, 8);
+            w.U8(rs.live ? 1 : 0);
+            ResyncSend(kRsHold, body, 9);
         }
         if (!rs.have_mine) return;
         for (uint32_t n = 0; n < kRsPacketsPerServe && !rs.queue.empty(); n++) {
@@ -2092,19 +2138,26 @@ void n64net_input::ResyncHandle(Reader &r, uint8_t player, uint8_t what) {
     if (what == kRsHold) {
         const uint32_t hold = r.U32(), size = r.U32();
         if (!r.ok || rs.host || id <= rs.id) return;   // (repeats of one already handled)
-        if (size != rs.size) {
+        const uint8_t live_byte = r.U8();
+        const bool live = r.ok && live_byte != 0;
+        if (size != rs.size || (live && !rs.capture)) {
             rs.id = id;
-            ResyncFail("the host's state has another size");
+            ResyncFail(size != rs.size ? "the host's state has another size" : "the host resyncs live, this game can't now");
             return;
         }
         ResyncBegin(id, hold);
+        rs.live = live;
         Log("n64net input: resync %u: the host holds every machine at tick %u\n", id, hold);
         if (last_sample_tick >= hold && local_started) ResyncFail("this machine is already past the hold tick");
         return;
     }
     if (what == kRsDone) {
         const uint32_t mask = r.U32();
-        if (r.ok && rs.host && rs.active && id == rs.id) rs.done_mask |= mask;
+        if (r.ok && rs.host && rs.active && id == rs.id) {
+            rs.done_mask |= mask;
+            const uint32_t at = r.U32();
+            if (r.ok) rs.resume_max = std::max(rs.resume_max, at);
+        }
         return;
     }
     if (!rs.active || id != rs.id) return;
@@ -2155,6 +2208,91 @@ void n64net_input::ResyncHandle(Reader &r, uint8_t player, uint8_t what) {
     (void)player;
 }
 
+// live: the state before the hold tick, as the game has it now (it calls this at the start of every tick it
+// simulates, live or replayed): captured again whenever a replay passes it, until it is final
+void n64net_input::ResyncCapturePoint(uint32_t tick) {
+    if (!rs.live || !rs.active || tick != rs.hold || rs.encode_started) return;
+    rs.capture(rs.user);
+    rs.captured = true;
+}
+
+void n64net_input::ResyncLiveStep(uint32_t tick) {
+    (void)tick;
+    ResyncMaybeStart();
+    if (!rs.active) {
+        ResyncServe();   // (a guest's "done" repeats)
+        return;
+    }
+    if (!rs.live) return;   // a hold resync: n64net_resync_hold drives it
+    if (Now() - rs.progress_at > kRsStallUsecs) {
+        ResyncFail("no progress for 20 s");
+        return;
+    }
+    // the capture is final once every input before the hold is confirmed and no replay before it is pending:
+    // encode and hash it on a worker thread (the game goes on)
+    if (rs.captured && !rs.encode_started && MinNextNeeded() >= rs.hold &&
+        !(rollback_pending && rollback_tick < rs.hold)) {
+        rs.encode_started = true;
+        rs.buf.assign(rs.size, 0);
+        rs.worker = std::thread([this] {
+            rs.save(rs.user, rs.buf.data());
+            rs.mine.resize(rs.pieces);
+            for (uint32_t i = 0; i < rs.pieces; i++) {
+                const uint32_t at = i * kRsPieceBytes;
+                rs.mine[i] = Fnv(rs.buf.data() + at, std::min(kRsPieceBytes, rs.size - at));
+            }
+            if (rs.host) rs.total = Fnv(rs.buf.data(), rs.size);
+            rs.encoded = true;
+        });
+    }
+    if (rs.encode_started && !rs.have_mine && rs.encoded) {
+        rs.Join();
+        rs.have_mine = true;
+        rs.progress_at = Now();
+    }
+    if (rs.host) {
+        const uint32_t need = ResyncNeededMask();
+        if (rs.have_mine && (need & ~rs.done_mask) == 0) {
+            Log("n64net input: resync %u done: every machine has the host's state of tick %u (taken by tick %u)\n",
+                rs.id, rs.hold, rs.resume_max);
+            rs.active = false;
+            rs.done++;
+            ResetSync(std::max(rs.hold, rs.resume_max));
+            rs.buf.clear();
+            rs.buf.shrink_to_fit();
+            return;
+        }
+    } else {
+        ResyncGuestStep();
+        if (!rs.active) return;
+    }
+    ResyncServe();
+    if (Now() - last_send_usecs >= 10000) SendInputs();
+}
+
+// live, a guest: the host's state is here: load it now (the game replays from the hold tick to `tick`)
+int n64net_input::ResyncTake(uint32_t tick, uint32_t *from) {
+    ResyncLiveStep(tick);
+    if (rs.host || !rs.active || !rs.live || !rs.ready) return 0;
+    rs.load(rs.user, rs.buf.data());
+    slot_tick.assign(slot_tick.size(), kNoTick);   // the rollback driver's states are from the old timeline
+    rollback_pending = false;   // (the replay from the hold uses every input known now)
+    Log("n64net input: resync %u: the host's state of tick %u taken at tick %u (replaying %u ticks)\n", rs.id,
+        rs.hold, tick, tick - rs.hold);
+    *from = rs.hold;
+    rs.active = false;
+    rs.ready = false;
+    rs.done++;
+    rs.done_id = rs.id;
+    rs.resume = tick;
+    rs.done_repeats = kRsDoneRepeats;
+    rs.done_at = 0;
+    ResetSync(tick);
+    rs.buf.clear();
+    rs.buf.shrink_to_fit();
+    return 1;
+}
+
 void n64net_resync_enable(n64net_input *net, int is_host, uint32_t state_size,
                           void (*save)(void *user, uint8_t *out), void (*load)(void *user, const uint8_t *in),
                           void *user) {
@@ -2167,6 +2305,15 @@ void n64net_resync_enable(n64net_input *net, int is_host, uint32_t state_size,
     net->rs.user = user;
 }
 
+void n64net_resync_set_live(n64net_input *net, void (*capture)(void *user)) { net->rs.capture = capture; }
+
+void n64net_resync_capture_point(n64net_input *net, uint32_t tick) { net->ResyncCapturePoint(tick); }
+
+int n64net_resync_take(n64net_input *net, uint32_t tick, uint32_t *from) {
+    if (!net->rs.enabled || (net->rs.active && !net->rs.live)) return 0;   // (a hold resync: n64net_resync_hold)
+    return net->ResyncTake(tick, from);
+}
+
 int n64net_resync_request(n64net_input *net) {
     if (!net->rs.enabled || !net->rs.host || net->rs.failed) return 0;
     net->rs.requested = true;
@@ -2177,6 +2324,10 @@ int n64net_resync_hold(n64net_input *net, uint32_t tick) {
     n64net_input::Resync &rs = net->rs;
     if (!rs.enabled) return 0;
     net->ResyncMaybeStart();
+    if (rs.active && rs.live) {   // nobody holds: the work goes on in the background (n64net_resync_take)
+        net->ResyncLiveStep(tick);
+        return 0;
+    }
     if (!rs.active) {
         net->ResyncServe();   // (a guest's "done" repeats)
         return 0;

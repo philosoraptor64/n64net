@@ -35,6 +35,7 @@ uint32_t gLateStart = 0;      // peer 1 starts this many frames late
 uint32_t gCorruptTick = 0;
 uint32_t gAutoMax = 0;
 bool gResync = false;         // resync after the desync (peer 0 is the host)
+bool gLive = false;           // live resync (nobody holds)
 
 struct Game {  // the "simulation": two points moved by the pads, plus an RNG (and memory it scribbles on)
     int32_t x[2], y[2];
@@ -68,6 +69,7 @@ struct Peer {
     int frames_waited = 0;
     uint32_t hashes[256] = {};  // state hash after reaching tick t (resims rewrite)
     uint32_t next_check = 10;
+    Game captured;   // live resync: the state at the hold tick
 };
 Peer gPeers[2];
 
@@ -98,7 +100,8 @@ void Save(void *u, uint32_t slot) {
     p->slots[slot] = p->game;
 }
 void Load(void *u, uint32_t slot) { Peer *p = (Peer *)u; p->game = p->slots[slot]; }
-void SaveAll(void *u, uint8_t *out) { memcpy(out, &((Peer *)u)->game, sizeof(Game)); }
+void SaveAll(void *u, uint8_t *out) { memcpy(out, gLive ? &((Peer *)u)->captured : &((Peer *)u)->game, sizeof(Game)); }
+void Capture(void *u) { ((Peer *)u)->captured = ((Peer *)u)->game; }
 void LoadAll(void *u, const uint8_t *in) { memcpy(&((Peer *)u)->game, in, sizeof(Game)); }
 void Advance(void *u) {
     Peer *p = (Peer *)u;
@@ -164,6 +167,7 @@ int Run(const char *name, uint32_t window, uint32_t delay, int loss, int latency
         p.net = n64net_input_create(&c);
         if (gAutoMax) n64net_input_set_auto_delay(p.net, 1, gAutoMax);
         if (gResync) n64net_resync_enable(p.net, i == 0, sizeof(Game), SaveAll, LoadAll, &p);
+        if (gResync && gLive) n64net_resync_set_live(p.net, Capture);
     }
     uint32_t held[2] = {0, 0};
     uint32_t stalls[2] = {0, 0};
@@ -295,6 +299,11 @@ int main() {
     rc |= Run("resync (rollback)", 8, 2, 0, 20, 5, 3000, false);
     rc |= Run("resync (rollback, 50ms+30 jitter, 10% loss)", 8, 2, 10, 50, 30, 3000, false);
     rc |= Run("resync (lockstep, 5% loss)", 0, 2, 5, 30, 10, 3000, false);
+    gLive = true;   // nobody holds: held frames must stay 0
+    rc |= Run("live resync (rollback)", 8, 2, 0, 20, 5, 3000, false);
+    rc |= Run("live resync (rollback, 50ms+30 jitter, 10% loss)", 8, 2, 10, 50, 30, 3000, false);
+    rc |= Run("live resync (rollback, 120ms+40 jitter, 5% loss)", 8, 3, 5, 120, 40, 3000, false);
+    gLive = false;
     gResync = false;
     gCorruptTick = 0;
     printf(rc ? "SOME TESTS FAILED\n" : "ALL PASSED\n");
