@@ -33,6 +33,7 @@ std::deque<Packet> gWire;
 int gLossPercent = 0, gLatencyUsecs = 0, gJitterUsecs = 0;
 uint32_t gLateStart = 0;      // peer 1 starts this many frames late
 uint32_t gCorruptTick = 0;
+uint32_t gCorruptTick2 = 0;   // resync tests: a second desync later
 uint32_t gAutoMax = 0;
 bool gResync = false;         // resync after the desync (peer 0 is the host)
 bool gLive = false;           // live resync (nobody holds)
@@ -109,7 +110,7 @@ void Advance(void *u) {
     for (int i = 0; i < 2; i++) n64net_input_get(p->net, i, p->game.tick, &pads[i]);
     p->game.Step(pads);
     // resync tests: peer 1's simulation goes wrong at that tick (also when replayed: like a real desync)
-    if (gResync && p->id == 1 && p->game.tick == gCorruptTick) p->game.x[0]++;
+    if (gResync && p->id == 1 && (p->game.tick == gCorruptTick || (gCorruptTick2 && p->game.tick == gCorruptTick2))) p->game.x[0]++;
     p->hashes[p->game.tick % 256] = p->game.Hash();
 }
 
@@ -234,7 +235,8 @@ int Run(const char *name, uint32_t window, uint32_t delay, int loss, int latency
         const bool same = n64net_sync_matched(gPeers[0].net) + n64net_sync_matched(gPeers[1].net) > 2 * (gPeers[0].game.tick / 10) * 6 / 10;
         const int d = n64net_sync_desynced(gPeers[0].net, &dtick, &dkind) + n64net_sync_desynced(gPeers[1].net, &dtick, &dkind);
         const uint32_t matched = n64net_sync_matched(gPeers[0].net) + n64net_sync_matched(gPeers[1].net);
-        rc = (st0 == 0 && st1 == 0 && done[0] == 1 && done[1] == 1 && same && d == 0) ? 0 : 1;
+        const uint32_t want = gCorruptTick2 ? 2 : 1;
+        rc = (st0 == 0 && st1 == 0 && done[0] == want && done[1] == want && same && d == 0) ? 0 : 1;
         printf("%s: %s (status %d/%d, resyncs %u/%u, held frames %u/%u, ticks %u/%u, in step after %d, desynced %d, "
                "sync matched %u)\n", name, rc ? "FAIL" : "ok", st0, st1, done[0], done[1], held[0], held[1],
                gPeers[0].game.tick, gPeers[1].game.tick, same, d, matched);
@@ -303,7 +305,11 @@ int main() {
     rc |= Run("live resync (rollback)", 8, 2, 0, 20, 5, 3000, false);
     rc |= Run("live resync (rollback, 50ms+30 jitter, 10% loss)", 8, 2, 10, 50, 30, 3000, false);
     rc |= Run("live resync (rollback, 120ms+40 jitter, 5% loss)", 8, 3, 5, 120, 40, 3000, false);
+    gCorruptTick2 = 1500;
+    rc |= Run("live resync twice (rollback, 50ms+30 jitter, 10% loss)", 8, 2, 10, 50, 30, 3000, false);
     gLive = false;
+    rc |= Run("resync twice (rollback)", 8, 2, 0, 20, 5, 3000, false);
+    gCorruptTick2 = 0;
     gResync = false;
     gCorruptTick = 0;
     printf(rc ? "SOME TESTS FAILED\n" : "ALL PASSED\n");

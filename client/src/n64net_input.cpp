@@ -2274,6 +2274,7 @@ void n64net_input::ResyncLiveStep(uint32_t tick) {
 int n64net_input::ResyncTake(uint32_t tick, uint32_t *from) {
     ResyncLiveStep(tick);
     if (rs.host || !rs.active || !rs.live || !rs.ready) return 0;
+    driver_tick = rs.hold;   // (load() may ask n64net_rollback_callback_tick which tick the state is of)
     rs.load(rs.user, rs.buf.data());
     slot_tick.assign(slot_tick.size(), kNoTick);   // the rollback driver's states are from the old timeline
     rollback_pending = false;   // (the replay from the hold uses every input known now)

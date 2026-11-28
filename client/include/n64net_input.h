@@ -296,7 +296,8 @@ int n64net_resync_hold(n64net_input *net, uint32_t tick);
  *  - save() then runs on a worker thread and encodes that copy (never live memory: the game goes on meanwhile).
  *  - n64net_resync_take(net, t, &from): call once per live frame, before simulating tick t (with
  *    n64net_rollback_frame the driver does it). On a guest, once the host's state is here, it calls load() (the
- *    host's state before tick `from`, written over the game's state now) and returns 1: replay from `from` up to
+ *    host's state before tick `from`, written over the game's state now; n64net_rollback_callback_tick says
+ *    `from` there) and returns 1: replay from `from` up to
  *    t with the inputs known now, as after a rollback. n64net_resync_hold returns 0 in this mode.
  * The sync checks start again after the tick the guest took the state at. */
 void n64net_resync_set_live(n64net_input *net, void (*capture)(void *user));
