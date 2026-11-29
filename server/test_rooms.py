@@ -139,6 +139,31 @@ def main():
         late.cmd("JOINN", [G, "CCCC", late.lan()])
         check("...which then takes no one else", "ERR full" in texts(late.recv_all()))
 
+        # 6b. relay only: a member that sends "hidden" is never shown to the others; its room relays at once
+        rh, rg = Client(port), Client(port)
+        rh.cmd("HOST", [G, "RRRR", rh.lan()])
+        rh.recv_all()
+        rg.cmd("JOIN", [G, "RRRR", "hidden"])
+        ht, gt = texts(rh.recv_all()), texts(rg.recv_all())
+        peer_h = [t for t in ht if t.startswith("PEER RRRR")]
+        check("relay only (2 players): the host gets PEER with no address", peer_h and peer_h[0].split()[2:4] == ["-", "-"], str(ht))
+        check("relay only (2 players): the guest still learns the host", any(t.startswith("PEER RRRR") and t.split()[2] != "-" for t in gt), str(gt))
+        check("relay only (2 players): both get RELAYOK", "RELAYOK RRRR" in ht and "RELAYOK RRRR" in gt, str(ht + gt))
+        rg.raw(b"from-hidden")
+        check("relay only (2 players): relayed", b"from-hidden" in rh.recv_all())
+        q = [Client(port) for _ in range(3)]
+        q[0].cmd("HOSTN", [G, "QQQQ", q[0].lan()])
+        q[0].recv_all()
+        q[1].cmd("JOINN", [G, "QQQQ", "hidden"])
+        time.sleep(0.1)
+        q[2].cmd("JOINN", [G, "QQQQ", q[2].lan()])
+        got = [texts(c.recv_all(0.6)) for c in q]
+        about1 = [t for i in (0, 2) for t in got[i] if t.startswith("MEMBER QQQQ 1 ")]
+        check("relay only (room for 4): nobody gets member 1's address", about1 and all(t.split()[3:5] == ["-", "-"] for t in about1), str(about1))
+        check("relay only (room for 4): every member gets RELAYOK", all("RELAYOK QQQQ" in g for g in got), str(got))
+        port1 = q[1].lan().split(":")[1]
+        check("relay only: its port appears in no message", not any(port1 in t for i in (0, 2) for t in got[i]), str(got))
+
         # 7. host leaves a room for up to 4 with others in it: the one who joined first (member 1, now at the moved
         #    address) is the host, as member 0; the room stays (owner, 2026-11-24)
         cs[0].cmd("BYE", ["BBBB"])

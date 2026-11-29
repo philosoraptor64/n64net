@@ -35,6 +35,8 @@ Protocol: one ASCII datagram per message, starting with "N64R1 ".
     ERR version <host_build>             same game, different build (see below)
     MEMBER <code> <index> <public_ip:port> <lan_ip:port> <your_index> <your_token>
                                          (rooms for up to 4) one other member; index 0 = host
+    Relay only: a client that sends "hidden" as its <lan_ip:port> is never shown to the others: PEER and
+    MEMBER about it carry "- -" for both addresses, and its room relays from the start (RELAYOK to all).
     LEFT <code> <index>                  (rooms for up to 4) that member left (BYE, GONE, KICK, or its
                                          MOVE keepalives stopped for MEMBER_IDLE_SECS)
     HOSTMOVE <code> <index>              (rooms for up to 4) the host left (BYE, GONE, its keepalives stopped)
@@ -189,6 +191,11 @@ def valid_code(code):
 
 
 MAX_MEMBERS = 4
+HIDDEN = "hidden"   # a client's <lan_ip:port> field: relay only, keep its address from the others
+
+
+def hidden(lan):
+    return lan == HIDDEN
 
 
 class Member:
@@ -334,7 +341,25 @@ class Rendezvous(asyncio.DatagramProtocol):
         for i, m in ms:
             for j, o in ms:
                 if j != i:
-                    self.send(m.addr, f"MEMBER {room.code} {j} {self.visible_addr(o.addr, m.addr)} {o.lan} {i} {m.token}")
+                    pub, lan = self.shown(o.addr, o.lan, m.addr)
+                    self.send(m.addr, f"MEMBER {room.code} {j} {pub} {lan} {i} {m.token}")
+        self.relay_for_hidden(room, [m.lan for _, m in ms])
+
+    def shown(self, addr, lan, viewer):
+        """(public, lan) of a member as `viewer` may see it: "- -" for a relay-only member."""
+        if hidden(lan):
+            return "-", "-"
+        return self.visible_addr(addr, viewer), lan
+
+    def relay_for_hidden(self, room, lans):
+        """A room with a relay-only member relays from the start (nobody can dial it)."""
+        if not any(hidden(l) for l in lans if l):
+            return
+        if not room.relay:
+            log.info("room %s relaying for every member (a member is relay only)", room.code)
+        room.relay = True
+        for a in room.addresses():
+            self.send(a, f"RELAYOK {room.code}")
 
     def host_left(self, room, why):
         """The host of a room for up to 4 is gone: the member who joined first takes over (as member 0), or the room
@@ -378,8 +403,11 @@ class Rendezvous(asyncio.DatagramProtocol):
         return fmt_addr(member)
 
     def send_peers(self, room):
-        self.send(room.host, f"PEER {room.code} {self.visible_addr(room.guest, room.host)} {room.guest_lan} guest {room.host_token}")
-        self.send(room.guest, f"PEER {room.code} {self.visible_addr(room.host, room.guest)} {room.host_lan} host {room.guest_token}")
+        gp, gl = self.shown(room.guest, room.guest_lan, room.host)
+        hp, hl = self.shown(room.host, room.host_lan, room.guest)
+        self.send(room.host, f"PEER {room.code} {gp} {gl} guest {room.host_token}")
+        self.send(room.guest, f"PEER {room.code} {hp} {hl} host {room.guest_token}")
+        self.relay_for_hidden(room, [room.host_lan, room.guest_lan])
 
     def datagram_received(self, data, addr):
         if len(data) > MAX_PACKET:

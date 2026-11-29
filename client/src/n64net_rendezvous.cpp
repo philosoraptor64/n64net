@@ -208,6 +208,7 @@ class Session {
     std::string mToken;   // PEER's 6th field: this side's move token
     int mMemberIndex = 0, mPeerIndex = 0;
     bool mPaired = false;                // WaitForPeer found the first member
+    bool mPeerHidden = false;            // the server withheld the peer's address (it is relay-only)
     std::vector<std::string> mPending;   // MEMBER datagrams about other members, for the app (result.pending)
     sockaddr_in mPeer{};
     std::string mError;
@@ -247,10 +248,19 @@ bool Session::WaitForPeer() {
             }
         } else if (f[0] == "PEER" && f.size() >= 5) {
             sockaddr_in pub{}, lan{};
+            mCandidates.clear();
+            if (f[2] == "-") {
+                /* relay-only peer: no address to dial, everything goes through the server */
+                mPeerHidden = true;
+                if (f.size() >= 6) mToken = f[5];
+                mMemberIndex = mIsHost ? 0 : 1;
+                mPeerIndex = mIsHost ? 1 : 0;
+                mLog("n64net: room %s paired with %s (relay only)\n", f[1].c_str(), f[4].c_str());
+                return true;
+            }
             if (!Resolve(f[2], &pub)) {
                 continue;
             }
-            mCandidates.clear();
             mCandidates.push_back(pub);
             if (f.size() >= 6) {
                 mToken = f[5];
@@ -272,8 +282,16 @@ bool Session::WaitForPeer() {
                 continue;
             }
             sockaddr_in pub{}, lan{};
-            if (!Resolve(f[3], &pub)) continue;
             mCandidates.clear();
+            if (f[3] == "-") {
+                mPeerHidden = true;
+                mMemberIndex = atoi(f[5].c_str());
+                mPeerIndex = idx;
+                mToken = f[6];
+                mLog("n64net: room %s: member %d meets member %d (relay only)\n", f[1].c_str(), mMemberIndex, idx);
+                return true;
+            }
+            if (!Resolve(f[3], &pub)) continue;
             mCandidates.push_back(pub);
             if (Resolve(f[4], &lan) && !SameAddr(lan, pub) && lan.sin_addr.s_addr != 0) mCandidates.push_back(lan);
             mMemberIndex = atoi(f[5].c_str());
@@ -401,6 +419,7 @@ bool Session::RequestRelay() {
             continue;  // too late; stay on the relay so both sides agree
         }
         if (f.size() >= 2 && f[0] == "PUNCH" && f[1] == mRoom) {
+            if (mCfg.hide_address) continue;   /* answering would show our address */
             Send(from, "PUNCHACK " + mRoom + (mIsHost ? " host" : " guest"));
             continue;
         }
@@ -426,7 +445,8 @@ int Session::Run(N64NetRendezvousResult *out) {
         std::snprintf(out->error, sizeof(out->error), "args");
         return -1;
     }
-    mLan = LanAddr(mSock, mServer);
+    /* relay-only: tell the server to keep this machine's address to itself ("hidden" instead of the LAN address) */
+    mLan = mCfg.hide_address ? std::string("hidden") : LanAddr(mSock, mServer);
     mLog("n64net: %s room %s via %s (lan %s)\n", mIsHost ? "hosting" : "joining",
          mRoom.empty() ? "(random)" : mRoom.c_str(), AddrStr(mServer).c_str(), mLan.c_str());
 
@@ -436,8 +456,10 @@ int Session::Run(N64NetRendezvousResult *out) {
     }
     mPaired = true;
     bool relayed = false;
-    if (mCfg.force_relay || !Punch()) {
-        if (!mCfg.force_relay) {
+    if (mCfg.force_relay || mCfg.hide_address || mPeerHidden || !Punch()) {
+        if (mCfg.hide_address || mPeerHidden) {
+            mLog("n64net: relay only (%s): through the server\n", mCfg.hide_address ? "this machine" : "the other one");
+        } else if (!mCfg.force_relay) {
             mLog("n64net: no direct path after %d ms; asking the server to relay\n", kPunchTimeoutMs);
         }
         if (!RequestRelay()) {
@@ -531,8 +553,14 @@ extern "C" int n64net_rendezvous_parse_member(const void *data, int size, char r
     if (f.size() < 7 || f[0] != "MEMBER") return 0;
     std::snprintf(room_out, 8, "%s", f[1].c_str());
     if (index) *index = atoi(f[2].c_str());
-    if (pub && !Resolve(f[3], pub)) return 0;
-    if (lan && !Resolve(f[4], lan)) std::memset(lan, 0, sizeof(*lan));
+    if (f[3] == "-") {
+        /* a relay-only member: no address (zeroed); reach it through the server */
+        if (pub) std::memset(pub, 0, sizeof(*pub));
+        if (lan) std::memset(lan, 0, sizeof(*lan));
+    } else {
+        if (pub && !Resolve(f[3], pub)) return 0;
+        if (lan && !Resolve(f[4], lan)) std::memset(lan, 0, sizeof(*lan));
+    }
     if (my_index) *my_index = atoi(f[5].c_str());
     if (token_out && token_cap > 0) std::snprintf(token_out, (size_t)token_cap, "%s", f[6].c_str());
     return 1;

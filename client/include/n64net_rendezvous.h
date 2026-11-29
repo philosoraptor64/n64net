@@ -34,6 +34,9 @@ typedef struct N64NetRendezvousConfig {
      * member (a guest: the host; the host: its first guest). Members joining later arrive as MEMBER
      * datagrams on the socket during the session: n64net_rendezvous_parse_member. */
     int max_members;
+    /* Relay only: the room server keeps this machine's address from the other members (they reach it through
+     * the server, and so does this machine: it never sends to anyone directly). Costs the trip to the server. */
+    int hide_address;
 } N64NetRendezvousConfig;
 
 #define N64NET_RENDEZVOUS_MAX_PENDING 4
@@ -71,7 +74,8 @@ typedef struct N64NetRendezvousResult {
 
 /* Rooms for up to 4. A datagram from the server: "MEMBER": another member (fills its index, public and
  * LAN address, this machine's index and move token; returns 1) / "LEFT": a member left (index; returns
- * 2). Else 0. The game channel hole-punches a new member by sending to both addresses (the server has
+ * 2). Else 0. A relay-only member (hide_address) comes with both addresses zeroed: send to it
+ * through the server (the room relays). The game channel hole-punches a new member by sending to both addresses (the server has
  * told that member about us too) and treats whichever answers as its path. */
 int n64net_rendezvous_parse_member(const void *data, int size, char room_out[8], int *index,
                                    struct sockaddr_in *pub, struct sockaddr_in *lan, int *my_index,
